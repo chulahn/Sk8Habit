@@ -9,13 +9,18 @@ declare global {
   var localAuthPrisma: LocalPrismaClient | undefined;
 }
 
-const prisma = global.prisma ?? new PrismaClient();
-if (process.env.NODE_ENV !== "production") global.prisma = prisma;
+function getPrimaryPrisma(): PrismaClient {
+  if (!global.prisma) {
+    global.prisma = new PrismaClient();
+  }
+  return global.prisma;
+}
 
-const localAuthPrisma =
-  global.localAuthPrisma ?? new LocalPrismaClient();
-if (process.env.NODE_ENV !== "production") {
-  global.localAuthPrisma = localAuthPrisma;
+function getLocalPrisma(): LocalPrismaClient {
+  if (!global.localAuthPrisma) {
+    global.localAuthPrisma = new LocalPrismaClient();
+  }
+  return global.localAuthPrisma;
 }
 
 export type AuthDatabase = "primary" | "local";
@@ -24,7 +29,7 @@ export async function getAuthDatabase(): Promise<AuthDatabase> {
   if (process.env.NODE_ENV === "production") return "primary";
 
   try {
-    await prisma.$connect();
+    await getPrimaryPrisma().$connect();
     return "primary";
   } catch (error) {
     if (!isDatabaseUnavailable(error)) throw error;
@@ -32,7 +37,7 @@ export async function getAuthDatabase(): Promise<AuthDatabase> {
       "Primary database is unavailable; using the local authentication database.",
       error,
     );
-    await localAuthPrisma.$connect();
+    await getLocalPrisma().$connect();
     return "local";
   }
 }
@@ -41,18 +46,18 @@ export async function getSessionDatabase(
   database: AuthDatabase,
 ): Promise<AuthDatabase> {
   if (database === "local") {
-    await localAuthPrisma.$connect();
+    await getLocalPrisma().$connect();
   } else {
-    await prisma.$connect();
+    await getPrimaryPrisma().$connect();
   }
   return database;
 }
 
 export function findAuthUser(database: AuthDatabase, email: string) {
   if (database === "local") {
-    return localAuthPrisma.user.findUnique({ where: { email } });
+    return getLocalPrisma().user.findUnique({ where: { email } });
   }
-  return prisma.user.findUnique({ where: { email } });
+  return getPrimaryPrisma().user.findUnique({ where: { email } });
 }
 
 export function createAuthUser(
@@ -60,9 +65,9 @@ export function createAuthUser(
   data: { name: string | null; email: string; password: string },
 ) {
   if (database === "local") {
-    return localAuthPrisma.user.create({ data });
+    return getLocalPrisma().user.create({ data });
   }
-  return prisma.user.create({ data });
+  return getPrimaryPrisma().user.create({ data });
 }
 
 export function recordFailedLoginAttempt(
@@ -70,26 +75,29 @@ export function recordFailedLoginAttempt(
   data: { email: string; userId: number },
 ) {
   if (database === "local") {
-    return localAuthPrisma.failedLoginAttempt.create({ data });
+    return getLocalPrisma().failedLoginAttempt.create({ data });
   }
-  return prisma.failedLoginAttempt.create({ data });
+  return getPrimaryPrisma().failedLoginAttempt.create({ data });
 }
 
 export function recordLogin(database: AuthDatabase, userId: number) {
   if (database === "local") {
-    return localAuthPrisma.loginHistory.create({ data: { userId } });
+    return getLocalPrisma().loginHistory.create({ data: { userId } });
   }
-  return prisma.loginHistory.create({ data: { userId } });
+  return getPrimaryPrisma().loginHistory.create({ data: { userId } });
 }
 
 export function findUserDays(database: AuthDatabase, userId: number) {
   if (database === "local") {
-    return localAuthPrisma.day.findMany({
+    return getLocalPrisma().day.findMany({
       where: { userId },
       include: { habits: true },
     });
   }
-  return prisma.day.findMany({ where: { userId }, include: { habits: true } });
+  return getPrimaryPrisma().day.findMany({
+    where: { userId },
+    include: { habits: true },
+  });
 }
 
 type DaySaveInput = {
@@ -115,12 +123,12 @@ export async function saveUserDays(
       if (!day.id) continue;
       const dayId = day.id;
       tx.push(
-        localAuthPrisma.day.upsert({
+        getLocalPrisma().day.upsert({
           where: { id: dayId },
           update: { userId },
           create: { id: dayId, userId },
         }),
-        localAuthPrisma.habit.deleteMany({ where: { dayId } }),
+        getLocalPrisma().habit.deleteMany({ where: { dayId } }),
       );
       if (Array.isArray(day.habits) && day.habits.length > 0) {
         const habitIds = new Set<number>();
@@ -129,7 +137,7 @@ export async function saveUserDays(
           if (habitIds.has(id)) continue;
           habitIds.add(id);
           tx.push(
-            localAuthPrisma.habit.create({
+            getLocalPrisma().habit.create({
               data: {
                 id,
                 dayId,
@@ -144,7 +152,7 @@ export async function saveUserDays(
         }
       }
     }
-    await localAuthPrisma.$transaction(tx);
+    await getLocalPrisma().$transaction(tx);
     return;
   }
 
@@ -153,12 +161,12 @@ export async function saveUserDays(
     if (!day.id) continue;
     const dayId = day.id;
     tx.push(
-      prisma.day.upsert({
+      getPrimaryPrisma().day.upsert({
         where: { id: dayId },
         update: { userId },
         create: { id: dayId, userId },
       }),
-      prisma.habit.deleteMany({ where: { dayId } }),
+      getPrimaryPrisma().habit.deleteMany({ where: { dayId } }),
     );
     if (Array.isArray(day.habits) && day.habits.length > 0) {
       const habits = day.habits.map((habit) => ({
@@ -171,14 +179,14 @@ export async function saveUserDays(
         completed: Boolean(habit.completed),
       }));
       tx.push(
-        prisma.habit.createMany({
+        getPrimaryPrisma().habit.createMany({
           data: habits,
           skipDuplicates: true,
         }),
       );
     }
   }
-  await prisma.$transaction(tx);
+  await getPrimaryPrisma().$transaction(tx);
 }
 
 function isDatabaseUnavailable(error: unknown): boolean {
@@ -194,10 +202,10 @@ function isDatabaseUnavailable(error: unknown): boolean {
   return (
     error instanceof Error &&
     error.name === "PrismaClientInitializationError" &&
-    /Can't reach database server|Timed out fetching a new connection|server has closed the connection/i.test(
+    /Environment variable not found|Can't reach database server|Timed out fetching a new connection|server has closed the connection/i.test(
       error.message,
     )
   );
 }
 
-export default prisma;
+export default getPrimaryPrisma;
